@@ -8,6 +8,7 @@ const Args = struct {
     interval_ms: u32 = 1000,
     timeout_ms: u32 = 1000,
     ttl: u8 = 64,
+    with_color: bool = true,
 };
 
 // https://www.rfc-editor.org/info/rfc792/ page 13
@@ -55,6 +56,8 @@ fn parseArgs(args: []const []const u8) !Args {
     var interval_ms: u32 = 1000;
     var ttl: u8 = 64;
     var timeout_ms: u32 = 1000;
+    var with_color: bool = true;
+
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
@@ -74,6 +77,8 @@ fn parseArgs(args: []const []const u8) !Args {
             i += 1;
             if (i >= args.len) return error.MissingValue;
             timeout_ms = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--no-color")) {
+            with_color = false;
         } else if (arg[0] == '-') {
             return error.UnknownFlag;
         } else {
@@ -85,7 +90,7 @@ fn parseArgs(args: []const []const u8) !Args {
         return error.MissingTarget;
     }
 
-    return .{ .target = target.?, .count = count, .interval_ms = interval_ms, .ttl = ttl, .timeout_ms = timeout_ms };
+    return .{ .target = target.?, .count = count, .interval_ms = interval_ms, .ttl = ttl, .timeout_ms = timeout_ms, .with_color = with_color };
 }
 
 fn icmp_socket(io: Io) !std.Io.net.Socket {
@@ -208,6 +213,26 @@ const Stats = struct {
     }
 };
 
+// ANSI SGR (Select Graphic Rendition) codes: ESC [ <code> m
+// https://www.ecma-international.org/wp-content/uploads/ECMA-48_5th_edition_june_1991.pdf section 8.3.117
+const ansi = struct {
+    const reset = "\x1b[0m";
+    const green = "\x1b[32m";
+    const yellow = "\x1b[33m";
+    const red = "\x1b[31m";
+};
+
+// Colors rtt relative to the running average of prior replies (stats must
+// not have recorded the current sample yet — first reply has no baseline,
+// so it prints uncolored).
+fn colorForRtt(stats: *const Stats, rtt_ms: f64) []const u8 {
+    if (stats.received == 0) return "";
+    const avg_ms = stats.total_ms / @as(f64, @floatFromInt(stats.received));
+    if (rtt_ms <= avg_ms * 1.1) return ansi.green;
+    if (rtt_ms <= avg_ms * 1.5) return ansi.yellow;
+    return ansi.red;
+}
+
 pub fn main(init: std.process.Init) !void {
     const arena: std.mem.Allocator = init.arena.allocator();
 
@@ -265,8 +290,10 @@ pub fn main(init: std.process.Init) !void {
             seq += 1;
             continue;
         };
+        const color = if (args.with_color) colorForRtt(&stats, reply.rtt_ms) else "";
+        const color_reset = if (args.with_color) ansi.reset else "";
         stats.record(reply.rtt_ms);
-        try stdout_writer.print("{d} bytes from {s}: icmp_seq={d} ttl={d} time={d:.3} ms\n", .{ message.data.len, args.target, reply.sequence, reply.ttl, reply.rtt_ms });
+        try stdout_writer.print("{d} bytes from {s}: icmp_seq={d} ttl={d} time={s}{d:.3} ms{s}\n", .{ message.data.len, args.target, reply.sequence, reply.ttl, color, reply.rtt_ms, color_reset });
         try stdout_writer.flush();
 
         seq += 1;
