@@ -50,6 +50,9 @@ pub fn build(b: *std.Build) void {
             // definition if desireable (e.g. firmware for embedded devices).
             .target = target,
             .optimize = optimize,
+            // getpid() (used to derive the ICMP echo identifier) comes from
+            // libc — link it explicitly so this builds cross-platform.
+            .link_libc = true,
             // List of modules available for import in source files part of the
             // root module.
         }),
