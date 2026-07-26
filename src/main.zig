@@ -8,6 +8,16 @@ const EXIT_OK: u8 = 0;
 const EXIT_NO_REPLY: u8 = 1;
 const EXIT_ERROR: u8 = 2;
 
+const OutputMode = enum {
+    default,
+    graph,
+    json,
+
+    fn parse(s: []const u8) !OutputMode {
+        return std.meta.stringToEnum(OutputMode, s) orelse error.InvalidOutputMode;
+    }
+};
+
 const Args = struct {
     target: []const u8,
     count: ?u32 = null,
@@ -15,7 +25,7 @@ const Args = struct {
     timeout_ms: u32 = 1000,
     ttl: u8 = 64,
     with_color: bool = true,
-    out_json: bool = false,
+    output: OutputMode = .default,
 };
 
 // https://www.rfc-editor.org/info/rfc792/ page 13
@@ -64,7 +74,7 @@ fn parseArgs(args: []const []const u8) !Args {
     var ttl: u8 = 64;
     var timeout_ms: u32 = 1000;
     var with_color: bool = true;
-    var out_json: bool = false;
+    var output: OutputMode = .default;
 
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -87,8 +97,10 @@ fn parseArgs(args: []const []const u8) !Args {
             timeout_ms = try std.fmt.parseInt(u32, args[i], 10);
         } else if (std.mem.eql(u8, arg, "--no-color")) {
             with_color = false;
-        } else if (std.mem.eql(u8, arg, "--json")) {
-            out_json = true;
+        } else if (std.mem.eql(u8, arg, "-o") or std.mem.eql(u8, arg, "--output")) {
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            output = try OutputMode.parse(args[i]);
         } else if (arg[0] == '-') {
             return error.UnknownFlag;
         } else {
@@ -100,7 +112,7 @@ fn parseArgs(args: []const []const u8) !Args {
         return error.MissingTarget;
     }
 
-    return .{ .target = target.?, .count = count, .interval_ms = interval_ms, .ttl = ttl, .timeout_ms = timeout_ms, .with_color = with_color, .out_json = out_json };
+    return .{ .target = target.?, .count = count, .interval_ms = interval_ms, .ttl = ttl, .timeout_ms = timeout_ms, .with_color = with_color, .output = output };
 }
 
 fn icmp_socket(io: Io) !std.Io.net.Socket {
@@ -198,6 +210,53 @@ fn parseReply(buf: []const u8, identifier: u16, now_ns: i64) !PingReply {
     };
 }
 
+// Rolling RTT sparkline: fixed-size ring buffer rendered as unicode block
+// elements (U+2581-2588), scaled to the window's own min/max.
+// https://www.unicode.org/charts/PDF/U2580.pdf
+const SPARKLINE_LEVELS = [_][]const u8{ "\u{2581}", "\u{2582}", "\u{2583}", "\u{2584}", "\u{2585}", "\u{2586}", "\u{2587}", "\u{2588}" };
+const SPARKLINE_WINDOW = 20;
+
+const RttHistory = struct {
+    samples: [SPARKLINE_WINDOW]f64 = undefined,
+    len: usize = 0,
+    next: usize = 0,
+
+    fn push(self: *RttHistory, rtt_ms: f64) void {
+        self.samples[self.next] = rtt_ms;
+        self.next = (self.next + 1) % SPARKLINE_WINDOW;
+        if (self.len < SPARKLINE_WINDOW) self.len += 1;
+    }
+
+    // Writes the sparkline for the current window into `writer`, oldest first.
+    // When `with_color` is set, each bar is colored relative to the window's
+    // own average (same thresholds as colorForRtt).
+    fn write(self: *const RttHistory, writer: *Io.Writer, with_color: bool) !void {
+        var min_ms: f64 = std.math.floatMax(f64);
+        var max_ms: f64 = 0;
+        var total_ms: f64 = 0;
+        for (self.samples[0..self.len]) |s| {
+            if (s < min_ms) min_ms = s;
+            if (s > max_ms) max_ms = s;
+            total_ms += s;
+        }
+        const range = max_ms - min_ms;
+        const avg_ms = total_ms / @as(f64, @floatFromInt(self.len));
+
+        const start = if (self.len < SPARKLINE_WINDOW) 0 else self.next;
+        var i: usize = 0;
+        while (i < self.len) : (i += 1) {
+            const rtt_ms = self.samples[(start + i) % SPARKLINE_WINDOW];
+            const level: usize = if (range == 0)
+                SPARKLINE_LEVELS.len - 1
+            else
+                @min(SPARKLINE_LEVELS.len - 1, @as(usize, @intFromFloat((rtt_ms - min_ms) / range * @as(f64, @floatFromInt(SPARKLINE_LEVELS.len - 1)))));
+            if (with_color) try writer.writeAll(colorForAvg(rtt_ms, avg_ms));
+            try writer.writeAll(SPARKLINE_LEVELS[level]);
+            if (with_color) try writer.writeAll(ansi.reset);
+        }
+    }
+};
+
 const Stats = struct {
     sent: u32 = 0,
     received: u32 = 0,
@@ -248,15 +307,19 @@ const ansi = struct {
     const red = "\x1b[31m";
 };
 
+fn colorForAvg(rtt_ms: f64, avg_ms: f64) []const u8 {
+    if (rtt_ms <= avg_ms * 1.1) return ansi.green;
+    if (rtt_ms <= avg_ms * 1.5) return ansi.yellow;
+    return ansi.red;
+}
+
 // Colors rtt relative to the running average of prior replies (stats must
 // not have recorded the current sample yet — first reply has no baseline,
 // so it prints uncolored).
 fn colorForRtt(stats: *const Stats, rtt_ms: f64) []const u8 {
     if (stats.received == 0) return "";
     const avg_ms = stats.total_ms / @as(f64, @floatFromInt(stats.received));
-    if (rtt_ms <= avg_ms * 1.1) return ansi.green;
-    if (rtt_ms <= avg_ms * 1.5) return ansi.yellow;
-    return ansi.red;
+    return colorForAvg(rtt_ms, avg_ms);
 }
 
 fn fatal(io: Io, prog: []const u8, comptime fmt: []const u8, fmt_args: anytype) noreturn {
@@ -274,6 +337,7 @@ fn describeArgError(err: anyerror) []const u8 {
         error.UnknownFlag => "unknown flag",
         error.MissingTarget => "missing target host/IP",
         error.InvalidCharacter, error.Overflow => "invalid number",
+        error.InvalidOutputMode => "invalid -o/--output mode (want: default, graph, json)",
         else => "invalid arguments",
     };
 }
@@ -288,7 +352,7 @@ fn usage(writer: *Io.Writer, prog: []const u8) !void {
         \\  -t <ttl>     IP time-to-live (default: 64)
         \\  -W <ms>      per-reply timeout (default: 1000)
         \\  --no-color   disable RTT color output
-        \\  --json       emit newline-delimited JSON events instead of text
+        \\  -o, --output <mode>  output mode: default, graph, json (default: default)
         \\  -h, --help   show this help and exit
         \\
     , .{prog});
@@ -335,15 +399,17 @@ pub fn main(init: std.process.Init) !void {
 
     const pid: u16 = std.mem.nativeToBig(u16, @truncate(@as(u32, @intCast(std.c.getpid()))));
 
-    if (args.out_json) {
-        try std.json.Stringify.value(.{ .type = "start", .target = args.target }, .{}, stdout_writer);
-        try stdout_writer.writeByte('\n');
-    } else {
-        try stdout_writer.print("PING {s}\n", .{args.target});
+    switch (args.output) {
+        .json => {
+            try std.json.Stringify.value(.{ .type = "start", .target = args.target }, .{}, stdout_writer);
+            try stdout_writer.writeByte('\n');
+        },
+        .default, .graph => try stdout_writer.print("PING {s}\n", .{args.target}),
     }
     try stdout_writer.flush();
 
     var stats: Stats = .{};
+    var rtt_history: RttHistory = .{};
     var seq: u16 = 0;
     var recv_buf: [1024]u8 = undefined;
 
@@ -361,11 +427,15 @@ pub fn main(init: std.process.Init) !void {
         const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(args.timeout_ms), .clock = .real } };
         const message = sock.receiveTimeout(io, &recv_buf, timeout) catch |e| switch (e) {
             error.Timeout => {
-                if (args.out_json) {
-                    try std.json.Stringify.value(.{ .type = "timeout", .seq = seq }, .{}, stdout_writer);
-                    try stdout_writer.writeByte('\n');
-                } else {
-                    try stdout_writer.print("Request timeout for icmp_seq {d}\n", .{seq});
+                switch (args.output) {
+                    .json => {
+                        try std.json.Stringify.value(.{ .type = "timeout", .seq = seq }, .{}, stdout_writer);
+                        try stdout_writer.writeByte('\n');
+                    },
+                    .graph => {
+                        try stdout_writer.print("\x1b[2K\rRequest timeout for icmp_seq {d}", .{seq});
+                    },
+                    .default => try stdout_writer.print("Request timeout for icmp_seq {d}\n", .{seq}),
                 }
                 try stdout_writer.flush();
                 seq += 1;
@@ -376,32 +446,45 @@ pub fn main(init: std.process.Init) !void {
 
         const now_ns: i64 = @intCast(std.Io.Timestamp.now(io, .real).nanoseconds);
         const reply = parseReply(message.data, pid, now_ns) catch |e| {
-            if (args.out_json) {
-                try std.json.Stringify.value(.{ .type = "error", .seq = seq, .@"error" = @errorName(e) }, .{}, stdout_writer);
-                try stdout_writer.writeByte('\n');
-            } else {
-                try stdout_writer.print("bad reply (seq {d}): {s}\n", .{ seq, @errorName(e) });
+            switch (args.output) {
+                .json => {
+                    try std.json.Stringify.value(.{ .type = "error", .seq = seq, .@"error" = @errorName(e) }, .{}, stdout_writer);
+                    try stdout_writer.writeByte('\n');
+                },
+                .graph => try stdout_writer.print("\x1b[2K\rbad reply (seq {d}): {s}", .{ seq, @errorName(e) }),
+                .default => try stdout_writer.print("bad reply (seq {d}): {s}\n", .{ seq, @errorName(e) }),
             }
             try stdout_writer.flush();
             seq += 1;
             continue;
         };
-        if (args.out_json) {
-            stats.record(reply.rtt_ms);
-            try std.json.Stringify.value(.{
-                .type = "reply",
-                .bytes = message.data.len,
-                .from = args.target,
-                .seq = reply.sequence,
-                .ttl = reply.ttl,
-                .rtt_ms = reply.rtt_ms,
-            }, .{}, stdout_writer);
-            try stdout_writer.writeByte('\n');
-        } else {
-            const color = if (args.with_color) colorForRtt(&stats, reply.rtt_ms) else "";
-            const color_reset = if (args.with_color) ansi.reset else "";
-            stats.record(reply.rtt_ms);
-            try stdout_writer.print("{d} bytes from {s}: icmp_seq={d} ttl={d} time={s}{d:.3} ms{s}\n", .{ message.data.len, args.target, reply.sequence, reply.ttl, color, reply.rtt_ms, color_reset });
+        switch (args.output) {
+            .json => {
+                stats.record(reply.rtt_ms);
+                try std.json.Stringify.value(.{
+                    .type = "reply",
+                    .bytes = message.data.len,
+                    .from = args.target,
+                    .seq = reply.sequence,
+                    .ttl = reply.ttl,
+                    .rtt_ms = reply.rtt_ms,
+                }, .{}, stdout_writer);
+                try stdout_writer.writeByte('\n');
+            },
+            .graph => {
+                const color = if (args.with_color) colorForRtt(&stats, reply.rtt_ms) else "";
+                const color_reset = if (args.with_color) ansi.reset else "";
+                stats.record(reply.rtt_ms);
+                rtt_history.push(reply.rtt_ms);
+                try stdout_writer.print("\x1b[2K\r{d} bytes from {s}: icmp_seq={d} ttl={d} time={s}{d:.3} ms{s} ", .{ message.data.len, args.target, reply.sequence, reply.ttl, color, reply.rtt_ms, color_reset });
+                try rtt_history.write(stdout_writer, args.with_color);
+            },
+            .default => {
+                const color = if (args.with_color) colorForRtt(&stats, reply.rtt_ms) else "";
+                const color_reset = if (args.with_color) ansi.reset else "";
+                stats.record(reply.rtt_ms);
+                try stdout_writer.print("{d} bytes from {s}: icmp_seq={d} ttl={d} time={s}{d:.3} ms{s}\n", .{ message.data.len, args.target, reply.sequence, reply.ttl, color, reply.rtt_ms, color_reset });
+            },
         }
         try stdout_writer.flush();
 
@@ -413,7 +496,7 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    if (args.out_json) {
+    if (args.output == .json) {
         try stats.printJson(stdout_writer, args.target);
     } else {
         try stats.print(stdout_writer, args.target);

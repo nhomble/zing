@@ -6,6 +6,7 @@
 
 ```
 zing 8.8.8.8
+zing 8.8.8.8 -o graph
 ```
 
 ## Build
