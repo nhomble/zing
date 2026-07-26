@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 
 const Args = struct {
@@ -21,11 +22,20 @@ const IcmpEchoHeader = packed struct {
 const PACKET_LEN = 16; // 8-byte header + 8-byte timestamp payload
 const IP_HEADER_MIN_LEN = 20;
 
-// macOS/Darwin sockopt constants — not exposed in std, values from
-// <sys/socket.h> and <netinet/in.h>.
-const SOL_SOCKET = 0xffff;
-const SO_RCVTIMEO = 0x1006;
-const IP_TTL = 4;
+// SOL_SOCKET/SO_RCVTIMEO: https://pubs.opengroup.org/onlinepubs/9699919799/basedefs/sys_socket.h.html
+// IP_TTL: https://pubs.opengroup.org/onlinepubs/9699919799/basedefs/netinet_in.h.html
+//
+// std.posix.IP.TTL is void on darwin targets — a std gap, not wired up in
+// lib/std/c.zig's `pub const IP = switch (native_os) {...}`:
+// https://github.com/ziglang/zig/blob/master/lib/std/c.zig#L6559
+// Values below confirmed directly from headers:
+//   linux:  bits/in.h            -> IP_TTL 2
+//   darwin: <netinet/in.h>       -> IP_TTL 4
+const IP_TTL: c_int = switch (builtin.target.os.tag) {
+    .linux => std.posix.IP.TTL,
+    .macos, .ios, .tvos, .watchos, .visionos => 4,
+    else => @compileError("IP_TTL sockopt value unknown for this target"),
+};
 
 var interrupted = std.atomic.Value(bool).init(false);
 
@@ -107,7 +117,7 @@ fn setSocketTimeout(sock: std.Io.net.Socket, timeout_ms: u32) !void {
         .sec = @intCast(timeout_ms / 1000),
         .usec = @intCast((timeout_ms % 1000) * 1000),
     };
-    try std.posix.setsockopt(sock.handle, SOL_SOCKET, SO_RCVTIMEO, std.mem.asBytes(&tv));
+    try std.posix.setsockopt(sock.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv));
 }
 
 fn internet_checksum(bytes: []const u8) u16 {
