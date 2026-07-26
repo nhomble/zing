@@ -15,6 +15,7 @@ const Args = struct {
     timeout_ms: u32 = 1000,
     ttl: u8 = 64,
     with_color: bool = true,
+    out_json: bool = false,
 };
 
 // https://www.rfc-editor.org/info/rfc792/ page 13
@@ -63,6 +64,7 @@ fn parseArgs(args: []const []const u8) !Args {
     var ttl: u8 = 64;
     var timeout_ms: u32 = 1000;
     var with_color: bool = true;
+    var out_json: bool = false;
 
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -85,6 +87,8 @@ fn parseArgs(args: []const []const u8) !Args {
             timeout_ms = try std.fmt.parseInt(u32, args[i], 10);
         } else if (std.mem.eql(u8, arg, "--no-color")) {
             with_color = false;
+        } else if (std.mem.eql(u8, arg, "--json")) {
+            out_json = true;
         } else if (arg[0] == '-') {
             return error.UnknownFlag;
         } else {
@@ -96,7 +100,7 @@ fn parseArgs(args: []const []const u8) !Args {
         return error.MissingTarget;
     }
 
-    return .{ .target = target.?, .count = count, .interval_ms = interval_ms, .ttl = ttl, .timeout_ms = timeout_ms, .with_color = with_color };
+    return .{ .target = target.?, .count = count, .interval_ms = interval_ms, .ttl = ttl, .timeout_ms = timeout_ms, .with_color = with_color, .out_json = out_json };
 }
 
 fn icmp_socket(io: Io) !std.Io.net.Socket {
@@ -217,6 +221,22 @@ const Stats = struct {
             try writer.print("round-trip min/avg/max = {d:.3}/{d:.3}/{d:.3} ms\n", .{ self.min_ms, avg_ms, self.max_ms });
         }
     }
+
+    fn printJson(self: *const Stats, writer: *Io.Writer, target: []const u8) !void {
+        const loss_pct: f64 = if (self.sent == 0) 0 else 100.0 * (1.0 - @as(f64, @floatFromInt(self.received)) / @as(f64, @floatFromInt(self.sent)));
+        const avg_ms: f64 = if (self.received == 0) 0 else self.total_ms / @as(f64, @floatFromInt(self.received));
+        try std.json.Stringify.value(.{
+            .type = "summary",
+            .target = target,
+            .sent = self.sent,
+            .received = self.received,
+            .loss_pct = loss_pct,
+            .min_ms = if (self.received == 0) null else self.min_ms,
+            .avg_ms = if (self.received == 0) null else avg_ms,
+            .max_ms = if (self.received == 0) null else self.max_ms,
+        }, .{}, writer);
+        try writer.writeByte('\n');
+    }
 };
 
 // ANSI SGR (Select Graphic Rendition) codes: ESC [ <code> m
@@ -268,6 +288,7 @@ fn usage(writer: *Io.Writer, prog: []const u8) !void {
         \\  -t <ttl>     IP time-to-live (default: 64)
         \\  -W <ms>      per-reply timeout (default: 1000)
         \\  --no-color   disable RTT color output
+        \\  --json       emit newline-delimited JSON events instead of text
         \\  -h, --help   show this help and exit
         \\
     , .{prog});
@@ -314,7 +335,12 @@ pub fn main(init: std.process.Init) !void {
 
     const pid: u16 = std.mem.nativeToBig(u16, @truncate(@as(u32, @intCast(std.c.getpid()))));
 
-    try stdout_writer.print("PING {s}\n", .{args.target});
+    if (args.out_json) {
+        try std.json.Stringify.value(.{ .type = "start", .target = args.target }, .{}, stdout_writer);
+        try stdout_writer.writeByte('\n');
+    } else {
+        try stdout_writer.print("PING {s}\n", .{args.target});
+    }
     try stdout_writer.flush();
 
     var stats: Stats = .{};
@@ -335,7 +361,12 @@ pub fn main(init: std.process.Init) !void {
         const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(args.timeout_ms), .clock = .real } };
         const message = sock.receiveTimeout(io, &recv_buf, timeout) catch |e| switch (e) {
             error.Timeout => {
-                try stdout_writer.print("Request timeout for icmp_seq {d}\n", .{seq});
+                if (args.out_json) {
+                    try std.json.Stringify.value(.{ .type = "timeout", .seq = seq }, .{}, stdout_writer);
+                    try stdout_writer.writeByte('\n');
+                } else {
+                    try stdout_writer.print("Request timeout for icmp_seq {d}\n", .{seq});
+                }
                 try stdout_writer.flush();
                 seq += 1;
                 continue;
@@ -345,15 +376,33 @@ pub fn main(init: std.process.Init) !void {
 
         const now_ns: i64 = @intCast(std.Io.Timestamp.now(io, .real).nanoseconds);
         const reply = parseReply(message.data, pid, now_ns) catch |e| {
-            try stdout_writer.print("bad reply (seq {d}): {s}\n", .{ seq, @errorName(e) });
+            if (args.out_json) {
+                try std.json.Stringify.value(.{ .type = "error", .seq = seq, .@"error" = @errorName(e) }, .{}, stdout_writer);
+                try stdout_writer.writeByte('\n');
+            } else {
+                try stdout_writer.print("bad reply (seq {d}): {s}\n", .{ seq, @errorName(e) });
+            }
             try stdout_writer.flush();
             seq += 1;
             continue;
         };
-        const color = if (args.with_color) colorForRtt(&stats, reply.rtt_ms) else "";
-        const color_reset = if (args.with_color) ansi.reset else "";
-        stats.record(reply.rtt_ms);
-        try stdout_writer.print("{d} bytes from {s}: icmp_seq={d} ttl={d} time={s}{d:.3} ms{s}\n", .{ message.data.len, args.target, reply.sequence, reply.ttl, color, reply.rtt_ms, color_reset });
+        if (args.out_json) {
+            stats.record(reply.rtt_ms);
+            try std.json.Stringify.value(.{
+                .type = "reply",
+                .bytes = message.data.len,
+                .from = args.target,
+                .seq = reply.sequence,
+                .ttl = reply.ttl,
+                .rtt_ms = reply.rtt_ms,
+            }, .{}, stdout_writer);
+            try stdout_writer.writeByte('\n');
+        } else {
+            const color = if (args.with_color) colorForRtt(&stats, reply.rtt_ms) else "";
+            const color_reset = if (args.with_color) ansi.reset else "";
+            stats.record(reply.rtt_ms);
+            try stdout_writer.print("{d} bytes from {s}: icmp_seq={d} ttl={d} time={s}{d:.3} ms{s}\n", .{ message.data.len, args.target, reply.sequence, reply.ttl, color, reply.rtt_ms, color_reset });
+        }
         try stdout_writer.flush();
 
         seq += 1;
@@ -364,7 +413,11 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    try stats.print(stdout_writer, args.target);
+    if (args.out_json) {
+        try stats.printJson(stdout_writer, args.target);
+    } else {
+        try stats.print(stdout_writer, args.target);
+    }
     try stdout_writer.flush();
 
     if (stats.received == 0) std.process.exit(EXIT_NO_REPLY);
