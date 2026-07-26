@@ -80,7 +80,10 @@ fn parseArgs(args: []const []const u8) !Args {
 }
 
 fn icmp_socket() !c_int {
-    const sock = std.posix.system.socket(std.posix.AF.INET, std.posix.SOCK.RAW, std.posix.IPPROTO.ICMP);
+    // SOCK.DGRAM + IPPROTO.ICMP is the unprivileged "ping socket" - kernel
+    // scopes it to ICMP echo only, no CAP_NET_RAW/root needed (unlike
+    // SOCK.RAW).
+    const sock = std.posix.system.socket(std.posix.AF.INET, std.posix.SOCK.DGRAM, std.posix.IPPROTO.ICMP);
     if (sock < 0) return error.SocketCreationFailed;
     return sock;
 }
