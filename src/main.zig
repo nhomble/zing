@@ -2,6 +2,12 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
 
+// Exit status convention per iputils ping(8), EXIT STATUS section:
+// https://man7.org/linux/man-pages/man8/ping.8.html
+const EXIT_OK: u8 = 0;
+const EXIT_NO_REPLY: u8 = 1;
+const EXIT_ERROR: u8 = 2;
+
 const Args = struct {
     target: []const u8,
     count: ?u32 = null,
@@ -239,7 +245,7 @@ fn fatal(io: Io, prog: []const u8, comptime fmt: []const u8, fmt_args: anytype) 
     const stderr_writer = &stderr_file_writer.interface;
     stderr_writer.print("{s}: " ++ fmt, .{prog} ++ fmt_args) catch {};
     stderr_writer.flush() catch {};
-    std.process.exit(1);
+    std.process.exit(EXIT_ERROR);
 }
 
 fn describeArgError(err: anyerror) []const u8 {
@@ -293,7 +299,7 @@ pub fn main(init: std.process.Init) !void {
         try stderr_writer.print("{s}: {s}\n\n", .{ prog, describeArgError(e) });
         try usage(stderr_writer, prog);
         try stderr_writer.flush();
-        std.process.exit(1);
+        std.process.exit(EXIT_ERROR);
     };
     const addr = std.Io.net.IpAddress.resolve(io, args.target, 0) catch {
         fatal(io, prog, "could not resolve '{s}'\n", .{args.target});
@@ -360,4 +366,6 @@ pub fn main(init: std.process.Init) !void {
 
     try stats.print(stdout_writer, args.target);
     try stdout_writer.flush();
+
+    if (stats.received == 0) std.process.exit(EXIT_NO_REPLY);
 }
