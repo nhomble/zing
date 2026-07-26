@@ -79,36 +79,35 @@ fn parseArgs(args: []const []const u8) !Args {
     return .{ .target = target.?, .count = count, .interval_ms = interval_ms, .ttl = ttl, .timeout_ms = timeout_ms };
 }
 
-fn icmp_socket() !c_int {
+fn icmp_socket(io: Io) !std.Io.net.Socket {
     // SOCK.DGRAM + IPPROTO.ICMP is the unprivileged "ping socket" - kernel
     // scopes it to ICMP echo only, no CAP_NET_RAW/root needed (unlike
     // SOCK.RAW).
-    const sock = std.posix.system.socket(std.posix.AF.INET, std.posix.SOCK.DGRAM, std.posix.IPPROTO.ICMP);
-    if (sock < 0) return error.SocketCreationFailed;
-    return sock;
+    const local: std.Io.net.IpAddress = .{ .ip4 = .unspecified(0) };
+    return std.Io.net.IpAddress.bind(&local, io, .{ .mode = .dgram, .protocol = .icmp });
 }
 
-fn connectIp4(sock: c_int, ip4: std.Io.net.Ip4Address) !void {
+fn connectIp4(sock: std.Io.net.Socket, ip4: std.Io.net.Ip4Address) !void {
     const sock_addr = std.posix.sockaddr.in{
         .family = std.posix.AF.INET,
         .port = std.mem.nativeToBig(u16, ip4.port),
         .addr = @bitCast(ip4.bytes),
     };
-    const conn = std.posix.system.connect(sock, @ptrCast(&sock_addr), @sizeOf(std.posix.sockaddr.in));
+    const conn = std.posix.system.connect(sock.handle, @ptrCast(&sock_addr), @sizeOf(std.posix.sockaddr.in));
     if (conn < 0) return error.ConnectFailed;
 }
 
-fn setSocketTtl(sock: c_int, ttl: u8) !void {
+fn setSocketTtl(sock: std.Io.net.Socket, ttl: u8) !void {
     const val: c_int = ttl;
-    try std.posix.setsockopt(sock, std.posix.IPPROTO.IP, IP_TTL, std.mem.asBytes(&val));
+    try std.posix.setsockopt(sock.handle, std.posix.IPPROTO.IP, IP_TTL, std.mem.asBytes(&val));
 }
 
-fn setSocketTimeout(sock: c_int, timeout_ms: u32) !void {
+fn setSocketTimeout(sock: std.Io.net.Socket, timeout_ms: u32) !void {
     const tv = std.c.timeval{
         .sec = @intCast(timeout_ms / 1000),
         .usec = @intCast((timeout_ms % 1000) * 1000),
     };
-    try std.posix.setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, std.mem.asBytes(&tv));
+    try std.posix.setsockopt(sock.handle, SOL_SOCKET, SO_RCVTIMEO, std.mem.asBytes(&tv));
 }
 
 fn internet_checksum(bytes: []const u8) u16 {
@@ -212,8 +211,8 @@ pub fn main(init: std.process.Init) !void {
     const args = try parseArgs(prog_args);
     const io = init.io;
     const addr = try std.Io.net.IpAddress.resolve(io, args.target, 0);
-    const sock = try icmp_socket();
-    defer _ = std.posix.system.close(sock);
+    const sock = try icmp_socket(io);
+    defer sock.close(io);
 
     switch (addr) {
         .ip4 => |ip4| try connectIp4(sock, ip4),
@@ -245,11 +244,11 @@ pub fn main(init: std.process.Init) !void {
         const send_time_ns: i64 = @intCast(std.Io.Timestamp.now(io, .real).nanoseconds);
         const packet = buildPacket(pid, seq, send_time_ns);
 
-        const sent = std.posix.system.send(sock, &packet, packet.len, 0);
+        const sent = std.posix.system.send(sock.handle, &packet, packet.len, 0);
         if (sent < 0) return error.SendFailed;
         stats.sent += 1;
 
-        const received = std.posix.system.recv(sock, &recv_buf, recv_buf.len, 0);
+        const received = std.posix.system.recv(sock.handle, &recv_buf, recv_buf.len, 0);
         if (received < 0) {
             const err = std.c.errno(received);
             if (err == .AGAIN) {
