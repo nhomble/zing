@@ -233,13 +233,71 @@ fn colorForRtt(stats: *const Stats, rtt_ms: f64) []const u8 {
     return ansi.red;
 }
 
+fn fatal(io: Io, prog: []const u8, comptime fmt: []const u8, fmt_args: anytype) noreturn {
+    var stderr_buffer: [1024]u8 = undefined;
+    var stderr_file_writer: Io.File.Writer = .init(.stderr(), io, &stderr_buffer);
+    const stderr_writer = &stderr_file_writer.interface;
+    stderr_writer.print("{s}: " ++ fmt, .{prog} ++ fmt_args) catch {};
+    stderr_writer.flush() catch {};
+    std.process.exit(1);
+}
+
+fn describeArgError(err: anyerror) []const u8 {
+    return switch (err) {
+        error.MissingValue => "flag is missing its value",
+        error.UnknownFlag => "unknown flag",
+        error.MissingTarget => "missing target host/IP",
+        error.InvalidCharacter, error.Overflow => "invalid number",
+        else => "invalid arguments",
+    };
+}
+
+fn usage(writer: *Io.Writer, prog: []const u8) !void {
+    try writer.print(
+        \\Usage: {s} [options] <target>
+        \\
+        \\Options:
+        \\  -c <count>   number of pings to send (default: unlimited)
+        \\  -i <ms>      interval between pings (default: 1000)
+        \\  -t <ttl>     IP time-to-live (default: 64)
+        \\  -W <ms>      per-reply timeout (default: 1000)
+        \\  --no-color   disable RTT color output
+        \\  -h, --help   show this help and exit
+        \\
+    , .{prog});
+}
+
 pub fn main(init: std.process.Init) !void {
     const arena: std.mem.Allocator = init.arena.allocator();
 
     const prog_args = try init.minimal.args.toSlice(arena);
-    const args = try parseArgs(prog_args);
     const io = init.io;
-    const addr = try std.Io.net.IpAddress.resolve(io, args.target, 0);
+    const prog = std.fs.path.basename(prog_args[0]);
+
+    var stdout_buffer: [1024]u8 = undefined;
+    var stdout_file_writer: Io.File.Writer = .init(.stdout(), io, &stdout_buffer);
+    const stdout_writer = &stdout_file_writer.interface;
+
+    for (prog_args[1..]) |arg| {
+        if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
+            try usage(stdout_writer, prog);
+            try stdout_writer.flush();
+            return;
+        }
+    }
+
+    const args = parseArgs(prog_args) catch |e| {
+        var stderr_buffer: [1024]u8 = undefined;
+        var stderr_file_writer: Io.File.Writer = .init(.stderr(), io, &stderr_buffer);
+        const stderr_writer = &stderr_file_writer.interface;
+        try stderr_writer.print("{s}: {s}\n\n", .{ prog, describeArgError(e) });
+        try usage(stderr_writer, prog);
+        try stderr_writer.flush();
+        std.process.exit(1);
+    };
+    const addr = std.Io.net.IpAddress.resolve(io, args.target, 0) catch {
+        fatal(io, prog, "could not resolve '{s}'\n", .{args.target});
+    };
     const sock = try icmp_socket(io);
     defer sock.close(io);
 
@@ -249,10 +307,6 @@ pub fn main(init: std.process.Init) !void {
     installSigintHandler();
 
     const pid: u16 = std.mem.nativeToBig(u16, @truncate(@as(u32, @intCast(std.c.getpid()))));
-
-    var stdout_buffer: [1024]u8 = undefined;
-    var stdout_file_writer: Io.File.Writer = .init(.stdout(), io, &stdout_buffer);
-    const stdout_writer = &stdout_file_writer.interface;
 
     try stdout_writer.print("PING {s}\n", .{args.target});
     try stdout_writer.flush();
