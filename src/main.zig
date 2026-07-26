@@ -22,7 +22,6 @@ const IcmpEchoHeader = packed struct {
 const PACKET_LEN = 16; // 8-byte header + 8-byte timestamp payload
 const IP_HEADER_MIN_LEN = 20;
 
-// SOL_SOCKET/SO_RCVTIMEO: https://pubs.opengroup.org/onlinepubs/9699919799/basedefs/sys_socket.h.html
 // IP_TTL: https://pubs.opengroup.org/onlinepubs/9699919799/basedefs/netinet_in.h.html
 //
 // std.posix.IP.TTL is void on darwin targets — a std gap, not wired up in
@@ -97,27 +96,9 @@ fn icmp_socket(io: Io) !std.Io.net.Socket {
     return std.Io.net.IpAddress.bind(&local, io, .{ .mode = .dgram, .protocol = .icmp });
 }
 
-fn connectIp4(sock: std.Io.net.Socket, ip4: std.Io.net.Ip4Address) !void {
-    const sock_addr = std.posix.sockaddr.in{
-        .family = std.posix.AF.INET,
-        .port = std.mem.nativeToBig(u16, ip4.port),
-        .addr = @bitCast(ip4.bytes),
-    };
-    const conn = std.posix.system.connect(sock.handle, @ptrCast(&sock_addr), @sizeOf(std.posix.sockaddr.in));
-    if (conn < 0) return error.ConnectFailed;
-}
-
 fn setSocketTtl(sock: std.Io.net.Socket, ttl: u8) !void {
     const val: c_int = ttl;
     try std.posix.setsockopt(sock.handle, std.posix.IPPROTO.IP, IP_TTL, std.mem.asBytes(&val));
-}
-
-fn setSocketTimeout(sock: std.Io.net.Socket, timeout_ms: u32) !void {
-    const tv = std.c.timeval{
-        .sec = @intCast(timeout_ms / 1000),
-        .usec = @intCast((timeout_ms % 1000) * 1000),
-    };
-    try std.posix.setsockopt(sock.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv));
 }
 
 fn internet_checksum(bytes: []const u8) u16 {
@@ -163,13 +144,26 @@ const PingReply = struct {
     rtt_ms: f64,
 };
 
-fn parseReply(buf: []const u8, identifier: u16, now_ns: i64) !PingReply {
-    if (buf.len < IP_HEADER_MIN_LEN + 8) return error.ReplyTooShort;
+// SOCK.DGRAM + IPPROTO.ICMP on darwin still hands us the IP header along
+// with the ICMP payload; linux strips it for this socket type. See
+// https://github.com/torvalds/linux/blob/master/net/ipv4/ping.c (ping_recvmsg
+// skips straight to the ICMP payload) vs. bsd raw_usrreq.c which doesn't.
+const REPLY_HAS_IP_HEADER = switch (builtin.target.os.tag) {
+    .linux => false,
+    .macos, .ios, .tvos, .watchos, .visionos => true,
+    else => @compileError("unknown whether ICMP DGRAM replies include an IP header on this target"),
+};
 
-    const ihl: usize = (buf[0] & 0x0F) * 4;
+fn parseReply(buf: []const u8, identifier: u16, now_ns: i64) !PingReply {
+    const ihl: usize = if (REPLY_HAS_IP_HEADER) blk: {
+        if (buf.len < IP_HEADER_MIN_LEN + 8) return error.ReplyTooShort;
+        break :blk (buf[0] & 0x0F) * 4;
+    } else 0;
     if (buf.len < ihl + 8) return error.ReplyTooShort;
 
-    const ip_ttl = buf[8];
+    // TODO: linux doesn't expose reply TTL in the payload — needs IP_RECVTTL
+    // + reading the control message on receive, not implemented yet.
+    const ip_ttl: u8 = if (REPLY_HAS_IP_HEADER) buf[8] else 0;
     const icmp_bytes = buf[ihl..];
 
     const reply_header: IcmpEchoHeader = @bitCast(icmp_bytes[0..8].*);
@@ -224,13 +218,9 @@ pub fn main(init: std.process.Init) !void {
     const sock = try icmp_socket(io);
     defer sock.close(io);
 
-    switch (addr) {
-        .ip4 => |ip4| try connectIp4(sock, ip4),
-        .ip6 => return error.Ipv6NotSupported,
-    }
+    if (addr == .ip6) return error.Ipv6NotSupported;
 
     try setSocketTtl(sock, args.ttl);
-    try setSocketTimeout(sock, args.timeout_ms);
     installSigintHandler();
 
     const pid: u16 = std.mem.nativeToBig(u16, @truncate(@as(u32, @intCast(std.c.getpid()))));
@@ -254,29 +244,29 @@ pub fn main(init: std.process.Init) !void {
         const send_time_ns: i64 = @intCast(std.Io.Timestamp.now(io, .real).nanoseconds);
         const packet = buildPacket(pid, seq, send_time_ns);
 
-        const sent = std.posix.system.send(sock.handle, &packet, packet.len, 0);
-        if (sent < 0) return error.SendFailed;
+        try sock.send(io, &addr, &packet);
         stats.sent += 1;
 
-        const received = std.posix.system.recv(sock.handle, &recv_buf, recv_buf.len, 0);
-        if (received < 0) {
-            const err = std.c.errno(received);
-            if (err == .AGAIN) {
+        const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(args.timeout_ms), .clock = .real } };
+        const message = sock.receiveTimeout(io, &recv_buf, timeout) catch |e| switch (e) {
+            error.Timeout => {
                 try stdout_writer.print("Request timeout for icmp_seq {d}\n", .{seq});
-            } else {
-                try stdout_writer.print("recv failed: {s}\n", .{@tagName(err)});
-            }
-        } else {
-            const now_ns: i64 = @intCast(std.Io.Timestamp.now(io, .real).nanoseconds);
-            const reply = parseReply(recv_buf[0..@intCast(received)], pid, now_ns) catch |e| {
-                try stdout_writer.print("bad reply (seq {d}): {s}\n", .{ seq, @errorName(e) });
                 try stdout_writer.flush();
                 seq += 1;
                 continue;
-            };
-            stats.record(reply.rtt_ms);
-            try stdout_writer.print("{d} bytes from {s}: icmp_seq={d} ttl={d} time={d:.3} ms\n", .{ received, args.target, reply.sequence, reply.ttl, reply.rtt_ms });
-        }
+            },
+            else => return e,
+        };
+
+        const now_ns: i64 = @intCast(std.Io.Timestamp.now(io, .real).nanoseconds);
+        const reply = parseReply(message.data, pid, now_ns) catch |e| {
+            try stdout_writer.print("bad reply (seq {d}): {s}\n", .{ seq, @errorName(e) });
+            try stdout_writer.flush();
+            seq += 1;
+            continue;
+        };
+        stats.record(reply.rtt_ms);
+        try stdout_writer.print("{d} bytes from {s}: icmp_seq={d} ttl={d} time={d:.3} ms\n", .{ message.data.len, args.target, reply.sequence, reply.ttl, reply.rtt_ms });
         try stdout_writer.flush();
 
         seq += 1;
