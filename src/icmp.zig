@@ -66,7 +66,7 @@ const REPLY_HAS_IP_HEADER = switch (builtin.target.os.tag) {
     else => @compileError("unknown whether ICMP DGRAM replies include an IP header on this target"),
 };
 
-pub fn parseReply(buf: []const u8, identifier: u16, now_ns: i64) !PingReply {
+pub fn parseReply(buf: []const u8, identifier: u16, expected_seq: u16, now_ns: i64) !PingReply {
     const ihl: usize = if (REPLY_HAS_IP_HEADER) blk: {
         if (buf.len < IP_HEADER_MIN_LEN + 8) return error.ReplyTooShort;
         break :blk (buf[0] & 0x0F) * 4;
@@ -82,6 +82,9 @@ pub fn parseReply(buf: []const u8, identifier: u16, now_ns: i64) !PingReply {
     if (reply_header.type != 0) return error.NotEchoReply;
     if (reply_header.identifier != identifier) return error.IdentifierMismatch;
 
+    const sequence = std.mem.bigToNative(u16, reply_header.sequence);
+    if (sequence != expected_seq) return error.SequenceMismatch;
+
     var rtt_ms: f64 = 0;
     if (icmp_bytes.len >= 16) {
         const send_time_ns = std.mem.readInt(i64, icmp_bytes[8..16], .big);
@@ -90,7 +93,7 @@ pub fn parseReply(buf: []const u8, identifier: u16, now_ns: i64) !PingReply {
 
     return .{
         .ttl = ip_ttl,
-        .sequence = std.mem.bigToNative(u16, reply_header.sequence),
+        .sequence = sequence,
         .rtt_ms = rtt_ms,
     };
 }
