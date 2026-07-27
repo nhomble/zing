@@ -18,6 +18,24 @@ fn installSigintHandler() void {
     std.posix.sigaction(std.posix.SIG.INT, &act, null);
 }
 
+const ReceivedReply = struct {
+    reply: icmp.PingReply,
+    bytes: usize,
+};
+
+// wait for a message that matches our seq
+fn waitForReply(sock: std.Io.net.Socket, io: Io, recv_buf: []u8, deadline: Io.Timeout, pid: u16, seq: u16) !?ReceivedReply {
+    while (true) {
+        const message = sock.receiveTimeout(io, recv_buf, deadline) catch |e| switch (e) {
+            error.Timeout => return null,
+            else => return e,
+        };
+        const now_ns: i64 = @intCast(std.Io.Timestamp.now(io, .real).nanoseconds);
+        const parsed = icmp.parseReply(message.data, pid, seq, now_ns) catch continue;
+        return .{ .reply = parsed, .bytes = message.data.len };
+    }
+}
+
 pub fn main(init: std.process.Init) !void {
     const arena: std.mem.Allocator = init.arena.allocator();
 
@@ -84,46 +102,30 @@ pub fn main(init: std.process.Init) !void {
         try sock.send(io, &addr, &packet);
         stats.sent += 1;
 
-        const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(args.timeout_ms), .clock = .real } };
-        const message = sock.receiveTimeout(io, &recv_buf, timeout) catch |e| switch (e) {
-            error.Timeout => {
-                switch (args.output) {
-                    .json => {
-                        try std.json.Stringify.value(.{ .type = "timeout", .seq = seq }, .{}, stdout_writer);
-                        try stdout_writer.writeByte('\n');
-                    },
-                    .graph => {
-                        try stdout_writer.print("\x1b[2K\rRequest timeout for icmp_seq {d}", .{seq});
-                    },
-                    .default => try stdout_writer.print("Request timeout for icmp_seq {d}\n", .{seq}),
-                }
-                try stdout_writer.flush();
-                seq += 1;
-                continue;
-            },
-            else => return e,
-        };
-
-        const now_ns: i64 = @intCast(std.Io.Timestamp.now(io, .real).nanoseconds);
-        const reply = icmp.parseReply(message.data, pid, now_ns) catch |e| {
+        const deadline = (Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(args.timeout_ms), .clock = .real } }).toDeadline(io);
+        const received = (try waitForReply(sock, io, &recv_buf, deadline, pid, seq)) orelse {
             switch (args.output) {
                 .json => {
-                    try std.json.Stringify.value(.{ .type = "error", .seq = seq, .@"error" = @errorName(e) }, .{}, stdout_writer);
+                    try std.json.Stringify.value(.{ .type = "timeout", .seq = seq }, .{}, stdout_writer);
                     try stdout_writer.writeByte('\n');
                 },
-                .graph => try stdout_writer.print("\x1b[2K\rbad reply (seq {d}): {s}", .{ seq, @errorName(e) }),
-                .default => try stdout_writer.print("bad reply (seq {d}): {s}\n", .{ seq, @errorName(e) }),
+                .graph => {
+                    try stdout_writer.print("\x1b[2K\rRequest timeout for icmp_seq {d}", .{seq});
+                },
+                .default => try stdout_writer.print("Request timeout for icmp_seq {d}\n", .{seq}),
             }
             try stdout_writer.flush();
             seq += 1;
             continue;
         };
+        const reply = received.reply;
+        const recv_len = received.bytes;
         switch (args.output) {
             .json => {
                 stats.record(reply.rtt_ms);
                 try std.json.Stringify.value(.{
                     .type = "reply",
-                    .bytes = message.data.len,
+                    .bytes = recv_len,
                     .from = args.target,
                     .seq = reply.sequence,
                     .ttl = reply.ttl,
@@ -136,14 +138,14 @@ pub fn main(init: std.process.Init) !void {
                 const color_reset = if (args.with_color) display.ansi.reset else "";
                 stats.record(reply.rtt_ms);
                 rtt_history.push(reply.rtt_ms);
-                try stdout_writer.print("\x1b[2K\r{d} bytes from {s}: icmp_seq={d} ttl={d} time={s}{d:.3} ms{s} ", .{ message.data.len, args.target, reply.sequence, reply.ttl, color, reply.rtt_ms, color_reset });
+                try stdout_writer.print("\x1b[2K\r{d} bytes from {s}: icmp_seq={d} ttl={d} time={s}{d:.3} ms{s} ", .{ recv_len, args.target, reply.sequence, reply.ttl, color, reply.rtt_ms, color_reset });
                 try rtt_history.write(stdout_writer, args.with_color);
             },
             .default => {
                 const color = if (args.with_color) display.colorForRtt(&stats, reply.rtt_ms) else "";
                 const color_reset = if (args.with_color) display.ansi.reset else "";
                 stats.record(reply.rtt_ms);
-                try stdout_writer.print("{d} bytes from {s}: icmp_seq={d} ttl={d} time={s}{d:.3} ms{s}\n", .{ message.data.len, args.target, reply.sequence, reply.ttl, color, reply.rtt_ms, color_reset });
+                try stdout_writer.print("{d} bytes from {s}: icmp_seq={d} ttl={d} time={s}{d:.3} ms{s}\n", .{ recv_len, args.target, reply.sequence, reply.ttl, color, reply.rtt_ms, color_reset });
             },
         }
         try stdout_writer.flush();
