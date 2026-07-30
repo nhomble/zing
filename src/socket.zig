@@ -16,7 +16,7 @@ const IP_TTL: c_int = switch (builtin.target.os.tag) {
     else => @compileError("IP_TTL sockopt value unknown for this target"),
 };
 
-pub fn icmp_socket(io: Io) !std.Io.net.Socket {
+pub fn icmpSocket(io: Io) !std.Io.net.Socket {
     // SOCK.DGRAM + IPPROTO.ICMP is the unprivileged "ping socket" - kernel
     // scopes it to ICMP echo only, no CAP_NET_RAW/root needed (unlike
     // SOCK.RAW).

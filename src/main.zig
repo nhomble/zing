@@ -67,7 +67,7 @@ pub fn main(init: std.process.Init) !void {
     const addr = std.Io.net.IpAddress.resolve(io, args.target, 0) catch {
         cli.fatal(io, prog, "could not resolve '{s}'\n", .{args.target});
     };
-    const sock = try socket.icmp_socket(io);
+    const sock = try socket.icmpSocket(io);
     defer sock.close(io);
 
     if (addr == .ip6) return error.Ipv6NotSupported;
