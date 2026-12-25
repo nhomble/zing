@@ -57,3 +57,14 @@ jobs:
             --repo "${{ github.repository }}" \
             --title "${{ github.ref_name }}" \
             --generate-notes
+
+  bump-tap:
+    needs: release
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - uses: nhomble/homebrew-tap/bump@main
+        with:
+          formula: zing
+          tag: ${{ github.ref_name }}
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
